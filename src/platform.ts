@@ -20,6 +20,9 @@ import {
   ObjectType,
   Panel,
   PumpCircuit,
+  Sensor,
+  SensorTypes,
+  TemperatureSensorType,
   TemperatureUnits,
 } from './types';
 import {v4 as uuidv4} from 'uuid';
@@ -31,12 +34,14 @@ import {
   HEATER_KEY,
   LAST_TEMP_KEY,
   MODE_KEY,
+  PROBE_KEY,
   SELECT_KEY,
   SPEED_KEY,
   STATUS_KEY,
 } from './constants';
 import {HeaterAccessory} from './heaterAccessory';
 import EventEmitter from 'events';
+import { TemperatureAccessory } from './temperatureAccessory';
 
 type PentairConfig = {
   ipAddress: string;
@@ -46,6 +51,8 @@ type PentairConfig = {
   temperatureUnits: TemperatureUnits;
   minimumTemperature: number;
   maximumTemperature: number;
+  supportVSP: boolean;
+  airTemp: boolean;
 } & PlatformConfig;
 
 /**
@@ -67,6 +74,13 @@ export class PentairPlatform implements DynamicPlatformPlugin {
   private discoveryBuffer: never | never[] | undefined;
   private buffer = '';
   private readonly pumpIdToCircuitMap: Map<string, Circuit>;
+
+  // Telnet connection status
+  private lastMessageReceived = Date.now();
+  private isSocketAlive = false;
+  // Used by "maybereconnect" logic
+  private reconnecting = false;
+  private lastReconnectTime = 0;
 
   constructor(
     public readonly log: Logger,
@@ -94,12 +108,21 @@ export class PentairPlatform implements DynamicPlatformPlugin {
     // to start discovery of new accessories.
     this.api.on('didFinishLaunching', async () => {
       await this.connectToIntellicenter();
-      try {
-        this.discoverDevices();
-      } catch (error) {
-        this.log.error('IntelliCenter device discovery failed.', error);
-      }
     });
+
+    setInterval(() => {
+      const now = Date.now();
+      const silence = now - this.lastMessageReceived;
+
+      if (this.isSocketAlive && silence > 4 * 60 * 60 * 1000 /* 4 hours */) {
+        this.log.warn('No data from IntelliCenter in over 4 hours. Closing and restarting connection.');
+        this.connection.destroy();
+        this.isSocketAlive = false;
+        this.delay(30 * 1000).then(async () => {
+          await this.maybeReconnect();
+        });
+      }
+    }, 60000);
   }
 
   async connectToIntellicenter() {
@@ -124,6 +147,7 @@ export class PentairPlatform implements DynamicPlatformPlugin {
     EventEmitter.defaultMaxListeners = 50;
     this.connection.on('data', async (chunk) => {
       if (chunk.length > 0 && chunk[chunk.length - 1] === 10) {
+        this.lastMessageReceived = Date.now();
         const bufferedData = this.buffer + chunk;
         this.buffer = '';
         const lines = bufferedData.split(/\n/);
@@ -147,37 +171,44 @@ export class PentairPlatform implements DynamicPlatformPlugin {
     });
 
     this.connection.on('connect', () => {
+      this.isSocketAlive = true;
       this.log.debug('IntelliCenter socket connection has been established.');
+      this.discoverCommandsSent.length = 0;
+      this.discoveryBuffer = undefined;
+      try {
+        this.discoverDevices();
+      } catch (error) {
+        this.log.error('IntelliCenter device discovery failed.', error);
+      }
     });
 
     this.connection.on('ready', () => {
+      this.isSocketAlive = true;
       this.log.debug('IntelliCenter socket connection is ready.');
+
     });
 
     this.connection.on('failedlogin', (data) => {
+      this.isSocketAlive = false;
       this.log.error(`IntelliCenter login failed. Check configured username/password. ${data}`);
     });
 
     this.connection.on('close', () => {
+      this.isSocketAlive = false;
       this.log.error('IntelliCenter socket has been closed. Waiting 30 seconds and attempting to reconnect...');
-      this.delay(30000).then(() => {
+      this.delay(30000).then(async () => {
         this.log.info('Finished waiting. Attempting reconnect...');
-        this.connectToIntellicenter()
-          .then(() => {
-            this.discoverDevices();
-          })
-          .catch((error) => {
-            this.log.error('Failed to reconnect after socket closure. IntelliCenter will become unresponsive.' +
-              'Try restarting Homebridge.', error);
-          });
+        await this.maybeReconnect();
       });
     });
 
     this.connection.on('error', (data) => {
+      this.isSocketAlive = false;
       this.log.error(`IntelliCenter socket error has been detected. Socket will be closed. ${data}`);
     });
 
     this.connection.on('end', (data) => {
+      this.isSocketAlive = false;
       this.log.error(`IntelliCenter socket connection has ended. ${data}`);
     });
 
@@ -193,10 +224,14 @@ export class PentairPlatform implements DynamicPlatformPlugin {
   configureAccessory(accessory: PlatformAccessory) {
     this.log.debug('Loading accessory from cache:', accessory.displayName);
 
+    // const config = this.getConfig();
+    // const sensor = accessory.context.sensor;
+    const heater = accessory.context.heater;
+
     // add the restored accessory to the accessories cache so we can track if it has already been registered
     this.accessoryMap.set(accessory.UUID, accessory);
-    if (accessory.context.heater) {
-      this.heaters.set(accessory.UUID, accessory.context.heater);
+    if (heater) {
+      this.heaters.set(accessory.UUID, heater);
     }
   }
 
@@ -235,6 +270,9 @@ export class PentairPlatform implements DynamicPlatformPlugin {
                 if (CircuitTypes.has(existingAccessory.context.circuit?.objectType)) {
                   this.log.debug(`Object is a circuit. Updating circuit: ${change.objnam}`);
                   this.updateCircuit(existingAccessory, change.params);
+                } else if (SensorTypes.has(existingAccessory.context.sensor?.objectType)) {
+                  this.log.debug(`Object is a sensor. Updating sensor: ${change.objnam}`);
+                  this.updateSensor(existingAccessory, change.params);
                 } else {
                   this.log.warn(`Unhandled object type on accessory: ${JSON.stringify(existingAccessory.context)}`);
                 }
@@ -268,6 +306,21 @@ export class PentairPlatform implements DynamicPlatformPlugin {
     }
     this.api.updatePlatformAccessories([accessory]);
     new CircuitAccessory(this, accessory);
+  }
+
+  updateSensor(accessory: PlatformAccessory, params: never) {
+    if (accessory.context.sensor) {
+      const sensor = accessory.context.sensor;
+      if (sensor.objectType === ObjectType.Sensor) {
+        this.log.debug(`Updating temperature sensor ${sensor.name}`);
+        if (params[PROBE_KEY]) {
+          const probeValue = parseFloat(params[PROBE_KEY]);
+          sensor.probe = probeValue;
+          new TemperatureAccessory(this, accessory).updateTemperature(probeValue);
+        }
+      }
+    }
+    this.api.updatePlatformAccessories([accessory]);
   }
 
   updateHeaterStatuses(body: Body) {
@@ -331,6 +384,9 @@ export class PentairPlatform implements DynamicPlatformPlugin {
     const bodyIdMap = new Map<string, Body>();
     let heaters = [] as ReadonlyArray<Heater>;
     for (const panel of panels) {
+      for (const sensor of panel.sensors) {
+        this.discoverTemperatureSensor(panel, null, sensor);
+      }
       for (const pump of panel.pumps) {
         for (const pumpCircuit of pump.circuits as ReadonlyArray<PumpCircuit>) {
           circuitIdPumpMap.set(pumpCircuit.circuitId, pumpCircuit);
@@ -419,6 +475,53 @@ export class PentairPlatform implements DynamicPlatformPlugin {
     }
   }
 
+  discoverTemperatureSensor(panel: Panel, module: Module | null, sensor: Sensor) {
+    const uuid = this.api.hap.uuid.generate(sensor.id);
+
+    const hasHeater = panel.modules.some(m => m.heaters.length > 0);
+    const existingAccessory = this.accessoryMap.get(uuid);
+    let remove = false;
+    this.log.debug(`Config ${this.json(this.getConfig())}`);
+    if (!this.getConfig().airTemp && sensor.type === TemperatureSensorType.Air) {
+      this.log.debug(`Skipping air temperature sensor ${sensor.name} because air temperature is disabled in config`);
+      remove = true;
+    }
+
+    if (sensor.type === TemperatureSensorType.Pool && hasHeater) {
+      this.log.debug(`Skipping water temperature sensor ${sensor.name} because a heater is installed`);
+      remove = true;
+    }
+
+    if (remove) {
+      if (existingAccessory) {
+        this.accessoryMap.delete(uuid);
+        this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [existingAccessory]);
+      }
+      return;
+    }
+
+    if (existingAccessory) {
+      this.log.debug(`Restoring existing temperature sensor from cache: ${existingAccessory.displayName}`);
+      existingAccessory.context.sensor = sensor;
+      existingAccessory.context.module = module;
+      existingAccessory.context.panel = panel;
+      this.api.updatePlatformAccessories([existingAccessory]);
+
+      new TemperatureAccessory(this, existingAccessory);
+    } else {
+      this.log.debug(`Adding new temperature sensor: ${sensor.name} of type ${sensor.type}`);
+      const accessory = new this.api.platformAccessory(sensor.name, uuid);
+      accessory.context.sensor = sensor;
+      accessory.context.module = module;
+      accessory.context.panel = panel;
+      new TemperatureAccessory(this, accessory);
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+      this.accessoryMap.set(accessory.UUID, accessory);
+    }
+
+    this.subscribeForUpdates(sensor, [PROBE_KEY]);
+  }
+
   subscribeForUpdates(circuit: BaseCircuit, keys: ReadonlyArray<string>) {
     const command = {
       command: IntelliCenterRequestCommand.RequestParamList,
@@ -443,14 +546,49 @@ export class PentairPlatform implements DynamicPlatformPlugin {
   }
 
   sendCommandNoWait(command: IntelliCenterRequest): void {
+    if (!this.isSocketAlive) {
+      this.log.warn(`Cannot send command, socket is not alive: ${this.json(command)}`);
+      this.maybeReconnect();
+      return;
+    }
+
     const commandString = JSON.stringify(command);
     this.log.debug(`Sending fire and forget command to IntelliCenter: ${commandString}`);
     this.connection.send(commandString).catch((error) => {
       this.log.error(`Caught error in sendCommandNoWait for command ${this.json(command)}`, error);
+      this.maybeReconnect();
     });
   }
 
   delay(ms: number) {
     return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  private async maybeReconnect() {
+    const now = Date.now();
+
+    if (this.reconnecting) {
+      this.log.warn('Reconnect already in progress. Skipping.');
+      return;
+    }
+
+    if (now - this.lastReconnectTime < 30 * 1000) {
+      this.log.warn('Reconnect suppressed: too soon after last one.');
+      return;
+    }
+
+    this.reconnecting = true;
+    this.lastReconnectTime = now;
+
+    try {
+      this.log.warn('Attempting reconnect to IntelliCenter...');
+      this.connection.destroy();
+      await this.connectToIntellicenter();
+      this.log.info('Reconnect requested.');
+    } catch (error) {
+      this.log.error('Reconnect failed.', error);
+    } finally {
+      this.reconnecting = false;
+    }
   }
 }
