@@ -450,7 +450,7 @@ export class PentairPlatform implements DynamicPlatformPlugin {
     });
   }
 
-  delay(ms: number) {
+  delay(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 }

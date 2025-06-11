@@ -120,3 +120,6 @@ dist
 .pnp.*
 
 .idea
+
+# Claude Code documentation
+CLAUDE.md
