@@ -23,7 +23,7 @@ import {
   TemperatureUnits,
 } from './types';
 import {v4 as uuidv4} from 'uuid';
-import {mergeResponse, transformPanels, updateBody, updateCircuit, updatePump} from './util';
+import {mergeResponse, redactPassword, transformPanels, updateBody, updateCircuit, updatePump} from './util';
 import {
   ACT_KEY,
   DISCOVER_COMMANDS,
@@ -116,7 +116,7 @@ export class PentairPlatform implements DynamicPlatformPlugin {
     try {
       await this.connection.connect(telnetParams);
     } catch (error) {
-      this.log.error(`Connection to IntelliCenter failed. Check config: ${this.json(telnetParams)}`, error);
+      this.log.error(`Connection to IntelliCenter failed. Check config: ${this.json(redactPassword(telnetParams))}`, error);
     }
   }
 
