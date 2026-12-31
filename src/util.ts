@@ -260,3 +260,10 @@ export const mergeResponse = (target: never | never[], responseToAdd: never): vo
     }
   }
 };
+
+/**
+ * Returns a copy of the given params that is safe to log. The original is left untouched.
+ */
+export const redactPassword = <T extends { password?: string }>(params: T): T => {
+  return params.password ? {...params, password: '[REDACTED]'} : {...params};
+};

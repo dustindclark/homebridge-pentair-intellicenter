@@ -2,6 +2,7 @@ import {getIntelliBriteColor} from '../src/util';
 import {Color} from '../src/types';
 import {transformPanels} from '../src/util';
 import {mergeResponse} from '../src/util';
+import {redactPassword} from '../src/util';
 
 import beforeTransform from './resources/beforeTransform.json';
 import afterTransform from './resources/afterTransform.json';
@@ -60,5 +61,22 @@ describe('Test merge response', () => {
     //mergeResponse(response, sensorResponse as never);
     //mergeResponse(response, groupResponse as never);
     expect(response).toEqual(mergeResult);
+  });
+});
+
+describe('Test redact password', () => {
+  const params = {host: '192.168.1.100', port: 6681, username: 'john@doe.com', password: 'super-secret'};
+
+  it('Test password is redacted and other params are kept', () => {
+    const redacted = redactPassword(params);
+    expect(JSON.stringify(redacted)).not.toContain('super-secret');
+    expect(redacted).toEqual({...params, password: '[REDACTED]'});
+  });
+  it('Test original params are not modified', () => {
+    redactPassword(params);
+    expect(params.password).toEqual('super-secret');
+  });
+  it('Test missing password stays missing', () => {
+    expect(redactPassword({password: undefined}).password).toBeUndefined();
   });
 });
